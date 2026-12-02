@@ -141,45 +141,97 @@ function defaultObject(type, x, y) {
 
 /* ----------------------------------------------------------- custom antennas */
 
-const MAX_CUSTOM_WIRES = 12;
-const MAX_CUSTOM_POINTS = 40;       // per wire
-const MAX_CUSTOM_TOTAL = 80;
+const MAX_CUSTOM_WIRES = 40;
+const MAX_CUSTOM_POINTS = 40;       // per wire in a file or template; the editor splits them into straight wires
+const MAX_CUSTOM_TOTAL = 160;
 const COORD_LIMIT = 100;            // metres, each axis
+const RADIUS_MM = [0.1, 25];
+const MAX_WIRE_SEGMENTS = 100;
 const NAME_MAX = 24;
 
 const round3 = v => Math.round(v * 1000) / 1000 + 0;
 
-/* A plain dipole sized for the band, used when nothing better is available. */
+/* A custom antenna is a list of straight wires {points: [[x,y,z],[x,y,z]], radius_mm?, segments?} and a
+   source at a position (0 to 1) along one wire. Wires join where their ends share a point exactly. */
 function defaultCustom(centreMhz) {
   const half = round3(0.95 * (299.792458 / centreMhz) / 4);
-  return { wires: [{ points: [[-half, 0, 10], [0, 0, 10], [half, 0, 10]] }], feed: { wire: 0, point: 1 } };
+  return { wires: [{ points: [[-half, 0, 10], [half, 0, 10]] }], feed: { wire: 0, pos: 0.5 } };
 }
 
-function customPointTotal(c) { return c.wires.reduce((n, w) => n + w.points.length, 0); }
+function customWireLength(w) {
+  let t = 0;
+  for (let i = 1; i < w.points.length; i++) t += Math.hypot(...w.points[i].map((v, k) => v - w.points[i - 1][k]));
+  return t;
+}
+
+/* The point `pos` (0 to 1) of the way along a wire. */
+function polyAt(pts, pos) {
+  const lens = [];
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) { const l = Math.hypot(...pts[i].map((v, k) => v - pts[i - 1][k])); lens.push(l); total += l; }
+  if (total < 1e-12) return pts[0].slice();
+  let target = clamp(pos, 0, 1) * total;
+  for (let i = 0; i < lens.length; i++) {
+    if (target <= lens[i] || i === lens.length - 1) {
+      const t = lens[i] ? clamp(target / lens[i], 0, 1) : 0;
+      return pts[i].map((v, k) => v + t * (pts[i + 1][k] - v));
+    }
+    target -= lens[i];
+  }
+  return pts[0].slice();
+}
+function feedPoint(c) { return polyAt(c.wires[c.feed.wire].points, c.feed.pos); }
 
 function fixFeed(c) {
-  const wi = clamp(Math.round(c.feed.wire), 0, c.wires.length - 1);
-  const pi = clamp(Math.round(c.feed.point), 0, c.wires[wi].points.length - 1);
-  c.feed = { wire: wi, point: pi };
+  const wi = clamp(Math.round(Number.isFinite(c.feed.wire) ? c.feed.wire : 0), 0, c.wires.length - 1);
+  const pos = Number.isFinite(c.feed.pos) ? clamp(c.feed.pos, 0, 1) : 0.5;
+  c.feed = { wire: wi, pos: Math.round(pos * 10000) / 10000 };
 }
 
-/* Untrusted JSON -> a safe custom design, or null when it is unusable. */
+/* Untrusted JSON -> a safe custom design made of straight wires, or null when it is unusable.
+   Older designs (wires with several points, a feed at a point number) are split into straight wires. */
 function sanitizeCustom(raw) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.wires)) return null;
+  const f = raw.feed && typeof raw.feed === 'object' ? raw.feed : {};
+  const srcFeed = Math.round(numIn(f.wire, 0, Math.max(0, raw.wires.length - 1), 0));
   const wires = [];
-  let total = 0;
-  for (const w of raw.wires.slice(0, MAX_CUSTOM_WIRES)) {
-    if (!w || typeof w !== 'object' || !Array.isArray(w.points)) continue;
+  let feed = null, total = 0;
+  raw.wires.slice(0, MAX_CUSTOM_WIRES).forEach((w, wi) => {
+    if (!w || typeof w !== 'object' || !Array.isArray(w.points)) return;
     const pts = [];
     for (const p of w.points.slice(0, MAX_CUSTOM_POINTS)) {
       if (!Array.isArray(p) || p.length !== 3 || total + pts.length >= MAX_CUSTOM_TOTAL) continue;
-      pts.push(p.map(v => numIn(v, -COORD_LIMIT, COORD_LIMIT, 0)));
+      pts.push(p.map(v => round3(numIn(v, -COORD_LIMIT, COORD_LIMIT, 0))));
     }
-    if (pts.length >= 2) { wires.push({ points: pts }); total += pts.length; }
-  }
+    if (pts.length < 2 || wires.length >= MAX_CUSTOM_WIRES) return;
+    total += pts.length;
+    const r = Number(w.radius_mm);
+    const radius = Number.isFinite(r) && w.radius_mm !== null && w.radius_mm !== '' ? clamp(r, RADIUS_MM[0], RADIUS_MM[1]) : undefined;
+    const n = Number(w.segments);
+    const segments = pts.length === 2 && Number.isInteger(n) && n >= 1 ? Math.min(n, MAX_WIRE_SEGMENTS) : undefined;
+    const first = wires.length;
+    for (let k = 0; k + 1 < pts.length && wires.length < MAX_CUSTOM_WIRES; k++) {
+      const piece = { points: [pts[k], pts[k + 1]] };
+      if (radius !== undefined) piece.radius_mm = radius;
+      if (segments !== undefined) piece.segments = segments;
+      wires.push(piece);
+    }
+    if (wi === srcFeed) {
+      const lens = pts.slice(1).map((p, k) => Math.hypot(...p.map((v, j) => v - pts[k][j])));
+      const sum = lens.reduce((x, y) => x + y, 0);
+      if (f.point !== undefined && f.point !== null && !('pos' in f)) {            // an older design: a vertex
+        const pi = clamp(Math.round(Number(f.point) || 0), 0, pts.length - 1);
+        feed = pi === 0 ? { wire: first, pos: 0 } : { wire: first + pi - 1, pos: 1 };
+      } else {
+        let target = clamp(Number(f.pos), 0, 1) * sum, k = 0;
+        if (!Number.isFinite(target)) target = 0.5 * sum;
+        while (k < lens.length - 1 && target > lens[k]) { target -= lens[k]; k++; }
+        feed = { wire: Math.min(first + k, wires.length - 1), pos: lens[k] ? clamp(target / lens[k], 0, 1) : 0 };
+      }
+    }
+  });
   if (!wires.length) return null;
-  const f = raw.feed && typeof raw.feed === 'object' ? raw.feed : {};
-  const c = { wires, feed: { wire: numIn(f.wire, 0, wires.length - 1, 0), point: numIn(f.point, 0, 1e6, 1) } };
+  const c = { wires, feed: feed || { wire: 0, pos: 0.5 } };
   fixFeed(c);
   return c;
 }
@@ -187,7 +239,7 @@ function sanitizeCustom(raw) {
 function cloneCustom(c) { return JSON.parse(JSON.stringify(c)); }
 
 function customAddWire(c) {
-  if (c.wires.length >= MAX_CUSTOM_WIRES || customPointTotal(c) + 2 > MAX_CUSTOM_TOTAL) return false;
+  if (c.wires.length >= MAX_CUSTOM_WIRES) return false;
   const top = Math.max(1, ...c.wires.flatMap(w => w.points.map(p => p[2])));
   const [x, y] = c.wires[0].points[0];
   const q = v => round3(clamp(v, -COORD_LIMIT, COORD_LIMIT));
@@ -198,47 +250,42 @@ function customAddWire(c) {
 function customRemoveWire(c, wi) {
   if (c.wires.length <= 1 || wi < 0 || wi >= c.wires.length) return false;
   c.wires.splice(wi, 1);
-  if (c.feed.wire === wi) c.feed = { wire: 0, point: Math.min(1, c.wires[0].points.length - 1) };
-  else if (c.feed.wire > wi) c.feed = { wire: c.feed.wire - 1, point: c.feed.point };
+  if (c.feed.wire === wi) c.feed = { wire: 0, pos: 0.5 };
+  else if (c.feed.wire > wi) c.feed = { wire: c.feed.wire - 1, pos: c.feed.pos };
   fixFeed(c);
   return true;
 }
 
-/* A new point continues the last edge in the same direction and for the same length. */
-function customAddPoint(c, wi) {
-  const w = c.wires[wi];
-  if (!w || w.points.length >= MAX_CUSTOM_POINTS || customPointTotal(c) >= MAX_CUSTOM_TOTAL) return false;
-  const last = w.points[w.points.length - 1], prev = w.points[w.points.length - 2];
-  let d = last.map((v, k) => v - prev[k]);
-  if (Math.hypot(...d) < 1e-9) d = [2, 0, 0];
-  w.points.push(last.map((v, k) => round3(clamp(v + d[k], -COORD_LIMIT, COORD_LIMIT))));
-  return true;
+/* Height of the lowest point, and a way to lift or lower the whole antenna. */
+function customHeight(c) {
+  let z = Infinity;
+  for (const w of c.wires) for (const p of w.points) z = Math.min(z, p[2]);
+  return z;
 }
-
-function customRemovePoint(c, wi, pi) {
-  const w = c.wires[wi];
-  if (!w || w.points.length <= 2 || pi < 0 || pi >= w.points.length) return false;
-  w.points.splice(pi, 1);
-  if (c.feed.wire === wi && c.feed.point > pi) c.feed = { wire: wi, point: c.feed.point - 1 };
-  fixFeed(c);
-  return true;
+function customSetHeight(c, h) {
+  const d = h - customHeight(c);
+  for (const w of c.wires) w.points = w.points.map(p => [p[0], p[1], round3(clamp(p[2] + d, 0, COORD_LIMIT))]);
 }
 
 /* The points of a custom antenna as the solver will see them: scaled about the feed (and the lowest
    point's height), then turned by the rotation. Positions are relative to the antenna's own origin. */
-function customVertices(cfg) {
+function customTransform(cfg) {
   const c = cfg.custom;
-  if (!c) return [];
-  const f = c.wires[c.feed.wire].points[c.feed.point];
-  let zmin = Infinity;
-  for (const w of c.wires) for (const p of w.points) zmin = Math.min(zmin, p[2]);
+  const f = feedPoint(c);
+  const zmin = customHeight(c);
   const k = (cfg.params && Number.isFinite(cfg.params.scale_pct) ? cfg.params.scale_pct : 100) / 100;
   const rot = cfg.rotation || 0;
-  return c.wires.map(w => w.points.map(p => {
+  return p => {
     const q = rotPt(f[0] + k * (p[0] - f[0]), f[1] + k * (p[1] - f[1]), rot);
     return [q[0], q[1], zmin + k * (p[2] - zmin)];
-  }));
+  };
 }
+function customVertices(cfg) {
+  if (!cfg.custom) return [];
+  const T = customTransform(cfg);
+  return cfg.custom.wires.map(w => w.points.map(T));
+}
+function customFeedXYZ(cfg) { return customTransform(cfg)(feedPoint(cfg.custom)); }
 
 function pointSegDist(px, py, ax, ay, bx, by) {
   const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
@@ -770,17 +817,24 @@ function drawScene(ctx, W, H, st) {
       }
       ctx.setLineDash([]);
     }
-    const sel = editing.sel || editing.cfg.custom.feed;
-    verts.forEach((w, wi) => w.forEach((p, pi) => {
-      const q = at(p), on = wi === sel.wire && pi === sel.point;
+    verts.forEach(w => w.forEach(p => {
+      const q = at(p);
       ctx.beginPath();
-      ctx.arc(q[0], q[1], on ? 6 : 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = on ? ACCENT : '#fff';
+      ctx.arc(q[0], q[1], 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
       ctx.fill();
       ctx.lineWidth = 1.5;
-      ctx.strokeStyle = on ? '#fff' : INK;
+      ctx.strokeStyle = INK;
       ctx.stroke();
     }));
+    const fq = at(customFeedXYZ(editing.cfg));
+    ctx.beginPath();
+    ctx.arc(fq[0], fq[1], 6, 0, Math.PI * 2);
+    ctx.fillStyle = ACCENT;
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#fff';
+    ctx.stroke();
   }
 
   // peak markers and labels on top of everything
@@ -1084,7 +1138,7 @@ function initApp() {
   }
   /* Houses go to the solver relative to the antenna they are being solved for. */
   function housePart(a) {
-    if (state.houseEffect === 'off') return {};
+    if (state.houseEffect === 'off' || !Number.isFinite(a.x) || !Number.isFinite(a.y)) return {};   // the designer tests an antenna on its own
     const houses = state.objects.filter(o => o.type === 'house').map(o => ({
       x: round3(o.x - a.x), y: round3(o.y - a.y), w: o.w, d: o.d, h: o.h, roof: o.roof, rot: o.rot,
     }));
@@ -1376,16 +1430,11 @@ function initApp() {
     fsl.out.textContent = formatFreq(a.cfg.freq) + ' MHz';
     host.append(fsl.wrap);
 
-    if (a.cfg.antenna === 'custom') {
-      const sec = buildCustomSection(a);
-      const open = mk('button', 'btn small', 'Open in the designer');
-      open.type = 'button';
-      open.addEventListener('click', () => openDesigner({ kind: 'antenna', id: a.id }));
-      sec.querySelector('h3').after(open);
-      host.append(sec);
-    }
+    host.append(buildHeightControl(a));
+    if (a.cfg.antenna === 'custom') host.append(buildCustomSummary(a));
 
     for (const spec of typeOf(a).params) {
+      if (HEIGHT_KEYS.includes(spec.key)) continue;           // shown above as the height control
       const val = a.cfg.params[spec.key] ?? spec.default;
       a.cfg.params[spec.key] = val;
       const s = slider({ id: 'p-' + spec.key, label: spec.label, min: spec.min, max: spec.max, step: spec.step, unit: spec.unit, value: val,
@@ -1469,205 +1518,64 @@ function initApp() {
   }
 
   /* ---- custom antenna editor ---- */
-  function inlineHooks(a) {
-    return {
-      idp: 'c-',
-      hideName: true,
-      rebuild: () => buildEditor(),
-      changed: () => { schedule(a); redrawScene(); save(); },
-      redraw: () => redrawScene(),
-      renamed: () => { relabel(a); if (a.id === state.activeId) $('results-title').textContent = a.label; redrawScene(); save(); },
-      notify: msg => showNotice(msg),
-      clearNotice: () => { notice = ''; refreshError(); },
-    };
-  }
-  function buildCustomSection(a, hooks = inlineHooks(a)) {
+  /* The compact editor inside the garden panel; the full wire table lives in the designer. */
+  function buildCustomSummary(a) {
     const c = a.cfg.custom;
     const sec = mk('section', 'custom');
     sec.setAttribute('aria-label', 'Shape of the custom antenna');
-    if (!a.sel || a.sel.wire >= c.wires.length || a.sel.point >= c.wires[a.sel.wire].points.length) {
-      a.sel = { wire: c.feed.wire, point: c.feed.point };
-    }
-    const changed = (rebuild) => {
-      if (rebuild) hooks.rebuild();
-      hooks.changed();
-    };
     sec.append(mk('h3', '', 'Shape'));
-    sec.append(mk('p', 'note', 'Positions are in metres: x east, y north, z up. A height of 0 is the ground. '
-      + 'Wires connect only where they share a point at exactly the same position.'));
-
-    if (!hooks.hideName) {
-      // name
-      const nameWrap = mk('div', 'field');
-      const nameLab = mk('label', 'label', 'Name');
-      nameLab.htmlFor = hooks.idp + 'name';
-      const nameIn = document.createElement('input');
-      nameIn.type = 'text'; nameIn.id = hooks.idp + 'name'; nameIn.maxLength = NAME_MAX; nameIn.placeholder = 'Custom';
-      nameIn.value = a.cfg.name || '';
-      nameIn.addEventListener('input', () => {
-        const v = nameIn.value.trim().slice(0, NAME_MAX);
-        if (v) a.cfg.name = v; else delete a.cfg.name;
-        hooks.renamed();
-      });
-      nameWrap.append(nameLab, nameIn);
-      sec.append(nameWrap);
-    }
-
-    // wires
-    const pills = mk('div', 'pills');
-    pills.setAttribute('role', 'group');
-    pills.setAttribute('aria-label', 'Wires');
-    c.wires.forEach((w, wi) => {
-      const b = mk('button', 'pill', `Wire ${wi + 1}`);
-      b.type = 'button';
-      b.setAttribute('aria-pressed', String(wi === a.sel.wire));
-      b.addEventListener('click', () => { a.sel = { wire: wi, point: 0 }; hooks.rebuild(); hooks.redraw(); });
-      pills.append(b);
-    });
-    const addWire = mk('button', 'pill add', 'Add wire');
-    addWire.type = 'button';
-    addWire.disabled = c.wires.length >= MAX_CUSTOM_WIRES || customPointTotal(c) + 2 > MAX_CUSTOM_TOTAL;
-    addWire.addEventListener('click', () => {
-      if (customAddWire(c)) { a.sel = { wire: c.wires.length - 1, point: 0 }; changed(true); }
-    });
-    pills.append(addWire);
-    sec.append(pills);
-
-    // points of the selected wire
-    const wi = a.sel.wire, pts = c.wires[wi].points;
-    const table = mk('table', 'pts');
-    const cap = mk('caption', 'sr-only', `Points of wire ${wi + 1}`);
-    const head = mk('tr');
-    for (const t of ['Point', 'x', 'y', 'z', '']) head.append(mk('th', '', t));
-    head.children[4].className = 'sr-only';
-    head.children[4].textContent = 'Remove';
-    const thead = mk('thead'); thead.append(head);
-    const body = mk('tbody');
-    const rows = [];
-    pts.forEach((p, pi) => {
-      const tr = mk('tr', pi === a.sel.point ? 'sel' : '');
-      rows.push(tr);
-      const th = mk('th', '', String(pi + 1));
-      th.scope = 'row';
-      tr.append(th);
-      ['x', 'y', 'z'].forEach((ax, k) => {
-        const td = mk('td');
-        const inp = document.createElement('input');
-        inp.type = 'number'; inp.step = '0.1'; inp.min = -COORD_LIMIT; inp.max = COORD_LIMIT;
-        inp.value = p[k];
-        inp.setAttribute('aria-label', `Wire ${wi + 1}, point ${pi + 1}, ${ax}`);
-        inp.addEventListener('input', () => {
-          const v = parseFloat(inp.value);
-          const ok = Number.isFinite(v) && Math.abs(v) <= COORD_LIMIT;
-          inp.setAttribute('aria-invalid', String(!ok));
-          if (!ok) return;
-          p[k] = v;
-          changed(false);
-        });
-        td.append(inp);
-        tr.append(td);
-      });
-      const tdRm = mk('td');
-      const rm = mk('button', 'x', '\u00d7');
-      rm.type = 'button';
-      rm.setAttribute('aria-label', `Remove point ${pi + 1}`);
-      rm.disabled = pts.length <= 2;
-      rm.addEventListener('click', () => {
-        if (customRemovePoint(c, wi, pi)) { a.sel = { wire: wi, point: Math.min(pi, c.wires[wi].points.length - 1) }; changed(true); }
-      });
-      tdRm.append(rm);
-      tr.append(tdRm);
-      tr.addEventListener('focusin', () => {
-        if (a.sel.wire === wi && a.sel.point === pi) return;
-        a.sel = { wire: wi, point: pi };
-        rows.forEach((r, k) => r.classList.toggle('sel', k === pi));
-        hooks.redraw();
-      });
-      body.append(tr);
-    });
-    table.append(cap, thead, body);
-    sec.append(table);
-
-    const actions = mk('div', 'pair');
-    const addPt = mk('button', 'btn small', 'Add point');
-    addPt.type = 'button';
-    addPt.disabled = pts.length >= MAX_CUSTOM_POINTS || customPointTotal(c) >= MAX_CUSTOM_TOTAL;
-    addPt.addEventListener('click', () => {
-      if (customAddPoint(c, wi)) { a.sel = { wire: wi, point: c.wires[wi].points.length - 1 }; changed(true); }
-    });
-    const rmWire = mk('button', 'btn small danger', 'Remove wire');
-    rmWire.type = 'button';
-    rmWire.disabled = c.wires.length <= 1;
-    rmWire.addEventListener('click', () => {
-      if (customRemoveWire(c, wi)) { a.sel = { wire: Math.min(wi, c.wires.length - 1), point: 0 }; changed(true); }
-    });
-    actions.append(addPt, rmWire);
-    sec.append(actions);
-
-    // feed
-    const feedWrap = mk('div', 'field');
-    feedWrap.append(mk('span', 'label', 'Feed point'));
-    const feedRow = mk('div', 'pair');
-    const wireSel = document.createElement('select');
-    wireSel.setAttribute('aria-label', 'Feed wire');
-    c.wires.forEach((w, k) => { const o = mk('option', '', `Wire ${k + 1}`); o.value = k; wireSel.append(o); });
-    wireSel.value = c.feed.wire;
-    const pointSel = document.createElement('select');
-    pointSel.setAttribute('aria-label', 'Feed point');
-    const fillPoints = () => {
-      pointSel.textContent = '';
-      c.wires[c.feed.wire].points.forEach((_, k) => { const o = mk('option', '', `Point ${k + 1}`); o.value = k; pointSel.append(o); });
-      pointSel.value = c.feed.point;
-    };
-    fillPoints();
-    wireSel.addEventListener('change', () => { c.feed = { wire: Number(wireSel.value), point: 1 }; fixFeed(c); fillPoints(); changed(false); });
-    pointSel.addEventListener('change', () => { c.feed = { wire: c.feed.wire, point: Number(pointSel.value) }; changed(false); });
-    feedRow.append(wireSel, pointSel);
-    feedWrap.append(feedRow, mk('p', 'note', 'The transmitter connects here. Choose a point where exactly two wire segments meet, '
-      + 'or the end of a wire that touches the ground.'));
-    sec.append(feedWrap);
-
-    // templates
-    const tplWrap = mk('div', 'field');
-    const tplLab = mk('label', 'label', 'Start from a template');
-    tplLab.htmlFor = hooks.idp + 'template';
-    const tplRow = mk('div', 'pair');
-    const tplSel = document.createElement('select');
-    tplSel.id = hooks.idp + 'template';
-    for (const t of state.meta.templates) { const o = mk('option', '', t.label); o.value = t.id; tplSel.append(o); }
-    const tplBtn = mk('button', 'btn small', 'Replace shape');
-    tplBtn.type = 'button';
-    tplBtn.addEventListener('click', async () => {
-      tplBtn.disabled = true;
-      try {
-        const t = sanitizeCustom(await post('/api/template', { template: tplSel.value, design_mhz: bandOf(a).centre }));
-        if (!t) throw new Error('That template could not be loaded.');
-        a.prevCustom = cloneCustom(a.cfg.custom);
-        a.cfg.custom = t;
-        a.sel = null;
-        hooks.clearNotice();
-        changed(true);
-      } catch (e) {
-        hooks.notify(e.message);
-      } finally {
-        tplBtn.disabled = false;
-      }
-    });
-    tplRow.append(tplSel, tplBtn);
-    tplWrap.append(tplLab, tplRow);
-    if (a.prevCustom) {
-      const undo = mk('button', 'btn small', 'Undo replace');
-      undo.type = 'button';
-      undo.addEventListener('click', () => {
-        a.cfg.custom = a.prevCustom;
-        a.prevCustom = null;
-        a.sel = null;
-        changed(true);
-      });
-      tplWrap.append(undo);
-    }
-    sec.append(tplWrap);
+    const total = c.wires.reduce((t, w) => t + customWireLength(w), 0);
+    sec.append(mk('p', 'note', `${c.wires.length} ${c.wires.length === 1 ? 'wire' : 'wires'}, ${total.toFixed(1)} m of wire in total. `
+      + 'Edit the wire table, source and views in the designer.'));
+    const open = mk('button', 'btn primary', 'Edit shape in the designer');
+    open.type = 'button';
+    open.id = 'open-shape';
+    open.addEventListener('click', () => openDesigner({ kind: 'antenna', id: a.id }));
+    sec.append(open);
     return sec;
+  }
+
+  /* Height above ground: the preset's own height setting, or the lowest point of a custom shape. */
+  const HEIGHT_KEYS = ['height_m', 'apex_m'];
+  function buildHeightControl(a) {
+    const custom = a.cfg.antenna === 'custom';
+    const spec = custom
+      ? { label: 'Height above ground', min: 0, max: 60, step: 0.1 }
+      : typeOf(a).params.find(p => HEIGHT_KEYS.includes(p.key));
+    const wrap = mk('div', 'field height');
+    if (!spec) {
+      wrap.append(mk('span', 'label', 'Height above ground'),
+        mk('p', 'note', 'A vertical stands on the ground, so it has no height setting. To raise a design, build it as a custom antenna.'));
+      return wrap;
+    }
+    const get = () => custom ? customHeight(a.cfg.custom) : (a.cfg.params[spec.key] ?? spec.default);
+    const set = v => {
+      if (custom) customSetHeight(a.cfg.custom, v); else a.cfg.params[spec.key] = v;
+      schedule(a); redrawScene(); save();
+    };
+    const lab = mk('label', 'label', spec.label + (custom ? ' (lowest point)' : ''));
+    lab.htmlFor = 'h-num';
+    const row = mk('div', 'height-row');
+    const range = document.createElement('input');
+    range.type = 'range'; range.min = spec.min; range.max = spec.max; range.step = spec.step;
+    range.setAttribute('aria-label', 'Height in metres');
+    const num = document.createElement('input');
+    num.type = 'number'; num.id = 'h-num'; num.min = spec.min; num.max = custom ? COORD_LIMIT : spec.max; num.step = 0.1;
+    const unit = mk('span', 'unit', 'm');
+    const show = v => { num.value = round3(v); range.value = clamp(v, spec.min, spec.max); };
+    show(get());
+    range.addEventListener('input', () => { const v = Number(range.value); num.value = round3(v); num.removeAttribute('aria-invalid'); set(v); });
+    num.addEventListener('input', () => {
+      const v = parseFloat(num.value);
+      const ok = Number.isFinite(v) && v >= spec.min && v <= (custom ? COORD_LIMIT : spec.max);
+      num.setAttribute('aria-invalid', String(!ok));
+      if (!ok) return;
+      range.value = clamp(v, spec.min, spec.max);
+      set(v);
+    });
+    row.append(range, num, unit);
+    wrap.append(lab, row);
+    return wrap;
   }
 
   function setParamValue(a, key, value) {
@@ -1876,7 +1784,7 @@ function initApp() {
   const LIB_KEY = 'antenna-bench-library-v1';
   const DRAFT_KEY = 'antenna-bench-draft-v1';
   state.library = [];
-  const dz = { open: false, d: null, target: null, view: { yaw: -0.6, pitch: 0.45, zoom: 1 }, timer: null, ctrl: null, seq: 0,
+  const dz = { open: false, d: null, target: null, view: { mode: '3d', yaw: -0.6, pitch: 0.45, zoom: 1 }, timer: null, ctrl: null, seq: 0,
     result: null, error: '', msg: '', pending: false, opener: null, drag: null };
   const dCanvas = $('d-canvas');
 
@@ -1929,7 +1837,7 @@ function initApp() {
     }
     dz.target = target;
     dz.d = makeDraft(src);
-    dz.view = { yaw: -0.6, pitch: 0.45, zoom: 1 };
+    dz.view = { mode: '3d', yaw: -0.6, pitch: 0.45, zoom: 1 };
     dz.result = null; dz.error = ''; dz.msg = '';
     dz.opener = document.activeElement;
     dz.open = true;
@@ -1941,7 +1849,7 @@ function initApp() {
     $('d-add').textContent = target.kind === 'antenna' ? 'Update antenna in garden' : 'Add to garden';
     $('d-save').textContent = target.kind === 'library' ? 'Save changes' : 'Save to my antennas';
     buildDesignerForm();
-    drawD();
+    setViewMode('3d');
     scheduleD(0);
     $('d-close').focus();
   }
@@ -1964,22 +1872,73 @@ function initApp() {
     box.hidden = !text;
   }
 
-  const designerHooks = {
-    idp: 'd-',
-    rebuild: () => buildDesignerForm(),
-    changed: () => { saveDraft(); drawD(); scheduleD(); },
-    redraw: () => drawD(),
-    renamed: () => { saveDraft(); },
-    notify: msg => setDMsg(msg),
-    clearNotice: () => setDMsg(''),
-  };
+  const dChanged = () => { saveDraft(); drawD(); scheduleD(); };
+
+  /* The left side of the designer: name, height, the wire table, the source and templates. */
+  const WIRE_COLS = [['x1', 0, 0], ['y1', 0, 1], ['z1', 0, 2], ['x2', 1, 0], ['y2', 1, 1], ['z2', 1, 2]];
+  let tableCells = [];
+
+  function refreshTable() {                    // after a drag, a height change or a scale: show the model again
+    const c = dz.d.cfg.custom;
+    tableCells.forEach((row, wi) => {
+      const w = c.wires[wi];
+      if (!w) return;
+      WIRE_COLS.forEach(([, pi, k], ci) => { const el = row.inputs[ci]; if (el !== document.activeElement) { el.value = w.points[pi][k]; el.removeAttribute('aria-invalid'); } });
+      row.len.textContent = customWireLength(w).toFixed(2);
+    });
+    const h = $('d-height');
+    if (h && h !== document.activeElement) h.value = round3(customHeight(c));
+  }
+  function highlightRow() {
+    const sel = dz.d.sel;
+    document.querySelectorAll('#d-form .wires tbody tr').forEach((tr, i) => tr.classList.toggle('sel', !!sel && i === sel.wire));
+  }
 
   function buildDesignerForm() {
-    const d = dz.d, host = $('d-form');
+    const d = dz.d, c = d.cfg.custom, host = $('d-form');
     host.textContent = '';
-    const bandWrap = mk('div', 'field');
-    const bandLab = mk('label', 'label', 'Band to test on');
-    bandLab.htmlFor = 'd-band';
+    tableCells = [];
+    if (!d.sel || d.sel.wire >= c.wires.length) d.sel = { wire: c.feed.wire, point: 0 };
+    const rebuild = () => { buildDesignerForm(); dChanged(); };
+    const field = (label, id) => {
+      const wrap = mk('div', 'field');
+      const lab = mk('label', 'label', label);
+      lab.htmlFor = id;
+      wrap.append(lab);
+      return wrap;
+    };
+    const num = (id, value, { min, max, step, label } = {}) => {
+      const el = document.createElement('input');
+      el.type = 'number'; el.id = id; el.value = value;
+      if (min !== undefined) el.min = min;
+      if (max !== undefined) el.max = max;
+      if (step !== undefined) el.step = step;
+      if (label) el.setAttribute('aria-label', label);
+      return el;
+    };
+    const validate = (el, lo, hi, apply) => el.addEventListener('input', () => {
+      const v = parseFloat(el.value);
+      const ok = Number.isFinite(v) && v >= lo && v <= hi;
+      el.setAttribute('aria-invalid', String(!ok));
+      if (ok) apply(v);
+    });
+
+    // name
+    const nameWrap = field('Name', 'd-name');
+    const nameIn = document.createElement('input');
+    nameIn.type = 'text'; nameIn.id = 'd-name'; nameIn.maxLength = NAME_MAX; nameIn.placeholder = 'My antenna';
+    nameIn.value = d.cfg.name || '';
+    nameIn.addEventListener('input', () => {
+      const v = nameIn.value.trim().slice(0, NAME_MAX);
+      if (v) d.cfg.name = v; else delete d.cfg.name;
+      saveDraft();
+    });
+    nameWrap.append(nameIn);
+    host.append(nameWrap);
+
+    // band and default wire diameter
+    const top = mk('div', 'pair');
+    const bandWrap = field('Test frequency band', 'd-band');
     const bandSel = document.createElement('select');
     bandSel.id = 'd-band';
     for (const b of state.meta.bands) { const o = mk('option', '', `${b.label} (${b.start}–${b.stop} MHz)`); o.value = b.id; bandSel.append(o); }
@@ -1989,26 +1948,155 @@ function initApp() {
       d.cfg.band = b.id; d.cfg.freq = b.centre;
       saveDraft(); scheduleD(0);
     });
-    bandWrap.append(bandLab, bandSel,
-      mk('p', 'note', 'The preview is solved at the middle of this band. Templates are sized for it.'));
-    host.append(bandWrap);
+    bandWrap.append(bandSel);
+    const diaWrap = field('Wire diameter (mm)', 'd-dia');
+    const diaIn = num('d-dia', d.cfg.diameter, { min: 0.5, max: 12, step: 0.5 });
+    validate(diaIn, 0.5, 12, v => { d.cfg.diameter = v; refreshRadiusHints(); saveDraft(); scheduleD(); });
+    diaWrap.append(diaIn);
+    top.append(bandWrap, diaWrap);
+    host.append(top);
 
-    host.append(buildCustomSection(d, designerHooks));
-
-    const dia = mk('div', 'field');
-    const diaLab = mk('label', 'label', 'Wire diameter (mm)');
-    diaLab.htmlFor = 'd-dia';
-    const diaIn = document.createElement('input');
-    diaIn.type = 'number'; diaIn.id = 'd-dia'; diaIn.min = 0.5; diaIn.max = 12; diaIn.step = 0.5; diaIn.value = d.cfg.diameter;
-    diaIn.addEventListener('input', () => {
-      const v = parseFloat(diaIn.value);
-      const ok = Number.isFinite(v) && v >= 0.5 && v <= 12;
-      diaIn.setAttribute('aria-invalid', String(!ok));
-      if (!ok) return;
-      d.cfg.diameter = v; saveDraft(); scheduleD();
+    // height and scale, like MMANA's height and wire-scale boxes
+    const hs = mk('div', 'pair');
+    const hWrap = field('Height of lowest point (m)', 'd-height');
+    const hIn = num('d-height', round3(customHeight(c)), { min: 0, max: COORD_LIMIT, step: 0.1 });
+    validate(hIn, 0, COORD_LIMIT, v => { customSetHeight(c, v); refreshTable(); dChanged(); });
+    hWrap.append(hIn);
+    const sWrap = field('Scale all wires (%)', 'd-scale');
+    const sRow = mk('div', 'inline');
+    const sIn = num('d-scale', 100, { min: 10, max: 400, step: 1 });
+    const sBtn = mk('button', 'btn small', 'Apply');
+    sBtn.type = 'button';
+    sBtn.addEventListener('click', () => {
+      const v = parseFloat(sIn.value);
+      if (!Number.isFinite(v) || v < 10 || v > 400) { sIn.setAttribute('aria-invalid', 'true'); return; }
+      sIn.setAttribute('aria-invalid', 'false');
+      d.cfg.params.scale_pct = v;
+      bakeScale(d.cfg);
+      sIn.value = 100;
+      refreshTable(); dChanged();
     });
-    dia.append(diaLab, diaIn);
-    host.append(dia);
+    sRow.append(sIn, sBtn);
+    sWrap.append(sRow);
+    hs.append(hWrap, sWrap);
+    host.append(hs);
+
+    // the wire table
+    host.append(mk('h3', '', 'Wires'));
+    const wrapT = mk('div', 'tbl-wrap');
+    const table = mk('table', 'wires');
+    table.append(mk('caption', 'sr-only', 'Wires, with their end points in metres'));
+    const thead = mk('thead'), hr = mk('tr');
+    for (const t of ['#', 'X1', 'Y1', 'Z1', 'X2', 'Y2', 'Z2', 'Radius mm', 'Segs', 'Length', '']) hr.append(mk('th', '', t));
+    hr.lastChild.className = 'sr-only'; hr.lastChild.textContent = 'Remove';
+    thead.append(hr);
+    const body = mk('tbody');
+    const radiusInputs = [];
+    const refreshRadiusHints = () => radiusInputs.forEach(el => { el.placeholder = String(d.cfg.diameter / 2); });
+    c.wires.forEach((w, wi) => {
+      const tr = mk('tr', wi === d.sel.wire ? 'sel' : '');
+      const th = mk('th', '', String(wi + 1)); th.scope = 'row';
+      tr.append(th);
+      const inputs = [];
+      WIRE_COLS.forEach(([name, pi, k]) => {
+        const td = mk('td');
+        const inp = num(`d-w${wi}-${name}`, w.points[pi][k], { step: 0.1, min: -COORD_LIMIT, max: COORD_LIMIT, label: `Wire ${wi + 1} ${name.toUpperCase()}` });
+        validate(inp, -COORD_LIMIT, COORD_LIMIT, v => { w.points[pi][k] = v; row.len.textContent = customWireLength(w).toFixed(2); dChanged(); });
+        td.append(inp); tr.append(td); inputs.push(inp);
+      });
+      const tdR = mk('td'), rad = num(`d-w${wi}-r`, w.radius_mm ?? '', { step: 0.1, min: RADIUS_MM[0], max: RADIUS_MM[1], label: `Wire ${wi + 1} radius in mm` });
+      rad.addEventListener('input', () => {
+        if (rad.value === '') { delete w.radius_mm; rad.removeAttribute('aria-invalid'); dChanged(); return; }
+        const v = parseFloat(rad.value), ok = Number.isFinite(v) && v >= RADIUS_MM[0] && v <= RADIUS_MM[1];
+        rad.setAttribute('aria-invalid', String(!ok));
+        if (ok) { w.radius_mm = v; dChanged(); }
+      });
+      radiusInputs.push(rad); tdR.append(rad); tr.append(tdR);
+      const tdS = mk('td'), seg = num(`d-w${wi}-s`, w.segments ?? '', { step: 1, min: 1, max: MAX_WIRE_SEGMENTS, label: `Wire ${wi + 1} segments` });
+      seg.placeholder = 'auto';
+      seg.addEventListener('input', () => {
+        if (seg.value === '') { delete w.segments; seg.removeAttribute('aria-invalid'); dChanged(); return; }
+        const v = Number(seg.value), ok = Number.isInteger(v) && v >= 1 && v <= MAX_WIRE_SEGMENTS;
+        seg.setAttribute('aria-invalid', String(!ok));
+        if (ok) { w.segments = v; dChanged(); }
+      });
+      tdS.append(seg); tr.append(tdS);
+      const len = mk('td', 'len', customWireLength(w).toFixed(2));
+      tr.append(len);
+      const tdX = mk('td'), rm = mk('button', 'x', '×');
+      rm.type = 'button';
+      rm.setAttribute('aria-label', `Remove wire ${wi + 1}`);
+      rm.disabled = c.wires.length <= 1;
+      rm.addEventListener('click', () => { if (customRemoveWire(c, wi)) { d.sel = null; rebuild(); } });
+      tdX.append(rm); tr.append(tdX);
+      const row = { inputs, len };
+      tableCells.push(row);
+      tr.addEventListener('focusin', () => {
+        if (d.sel && d.sel.wire === wi) return;
+        d.sel = { wire: wi, point: 0 };
+        highlightRow(); drawD();
+      });
+      body.append(tr);
+    });
+    refreshRadiusHints();
+    table.append(thead, body);
+    wrapT.append(table);
+    host.append(wrapT);
+
+    const add = mk('button', 'btn small', 'Add wire');
+    add.type = 'button';
+    add.id = 'd-add-wire';
+    add.disabled = c.wires.length >= MAX_CUSTOM_WIRES;
+    add.addEventListener('click', () => { if (customAddWire(c)) { d.sel = { wire: c.wires.length - 1, point: 0 }; rebuild(); } });
+    host.append(add);
+
+    // the source
+    const src = field('Source (where the transmitter connects)', 'd-src-wire');
+    const srcRow = mk('div', 'pair');
+    const sw = document.createElement('select');
+    sw.id = 'd-src-wire';
+    sw.setAttribute('aria-label', 'Source wire');
+    c.wires.forEach((_, k) => { const o = mk('option', '', `Wire ${k + 1}`); o.value = k; sw.append(o); });
+    sw.value = c.feed.wire;
+    const posWrap = mk('div', 'inline');
+    const pos = num('d-src-pos', round3(c.feed.pos * 100), { min: 0, max: 100, step: 1, label: 'Source position along the wire, percent' });
+    posWrap.append(pos, mk('span', 'unit', '% along'));
+    sw.addEventListener('change', () => { c.feed = { wire: Number(sw.value), pos: c.feed.pos }; fixFeed(c); dChanged(); });
+    validate(pos, 0, 100, v => { c.feed = { wire: c.feed.wire, pos: v / 100 }; dChanged(); });
+    srcRow.append(sw, posWrap);
+    src.append(srcRow, mk('p', 'note', 'Use 50 % for the middle of a wire. At 0 or 100 % the wire end must touch another wire '
+      + '(or the ground): a free end cannot be fed.'));
+    host.append(src);
+
+    // templates
+    const tplWrap = field('Start from a template', 'd-template');
+    const tplRow = mk('div', 'pair');
+    const tplSel = document.createElement('select');
+    tplSel.id = 'd-template';
+    for (const t of state.meta.templates) { const o = mk('option', '', t.label); o.value = t.id; tplSel.append(o); }
+    const tplBtn = mk('button', 'btn small', 'Replace shape');
+    tplBtn.type = 'button';
+    tplBtn.addEventListener('click', async () => {
+      tplBtn.disabled = true;
+      try {
+        const t = sanitizeCustom(await post('/api/template', { template: tplSel.value, design_mhz: bandOf(d).centre }));
+        if (!t) throw new Error('That template could not be loaded.');
+        d.prevCustom = cloneCustom(d.cfg.custom);
+        d.cfg.custom = t;
+        d.sel = null;
+        setDMsg('');
+        rebuild();
+      } catch (e) { setDMsg(e.message); } finally { tplBtn.disabled = false; }
+    });
+    tplRow.append(tplSel, tplBtn);
+    tplWrap.append(tplRow);
+    if (d.prevCustom) {
+      const undo = mk('button', 'btn small', 'Undo replace');
+      undo.type = 'button';
+      undo.addEventListener('click', () => { d.cfg.custom = d.prevCustom; d.prevCustom = null; d.sel = null; rebuild(); });
+      tplWrap.append(undo);
+    }
+    host.append(tplWrap);
 
     const tune = mk('button', 'btn', 'Tune to resonance');
     tune.type = 'button';
@@ -2021,12 +2109,28 @@ function initApp() {
         if (t.key !== 'scale_pct') throw new Error('Could not tune this shape.');
         d.cfg.params.scale_pct = t.value;
         bakeScale(d.cfg);
-        saveDraft();
-        buildDesignerForm(); drawD(); scheduleD(0);
+        refreshTable(); dChanged(); scheduleD(0);
       } catch (e) { setDMsg(e.message); } finally { tune.disabled = false; }
     });
-    host.append(tune, mk('p', 'note', 'Resizes the whole shape, keeping its proportions, until the feed has no reactance. The new coordinates are written into the table.'));
+    host.append(tune, mk('p', 'note', 'Resizes the whole shape, keeping its proportions, until the feed has no reactance. '
+      + 'The new coordinates are written into the table.'));
+    host.append(mk('p', 'note', 'Wires join where an end of one is at exactly the same position as an end of another. '
+      + 'Dragging a point in the views moves every wire end that sits there. Radius is blank to use the wire diameter; '
+      + 'Segs is blank to let the program choose.'));
+    highlightRow();
   }
+
+  const VIEW_MODES = ['3d', 'top', 'front', 'side'];
+  function setViewMode(mode) {
+    dz.view.mode = mode;
+    document.querySelectorAll('#d-views .pill').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
+    $('d-vertical-wrap').hidden = mode !== '3d';
+    $('d-hint').textContent = mode === '3d'
+      ? 'Drag a point to move it. Drag empty space to rotate. Scroll to zoom.'
+      : 'Drag a point to move it in this view. Scroll to zoom.';
+    drawD();
+  }
+  document.querySelectorAll('#d-views .pill').forEach(b => b.addEventListener('click', () => setViewMode(b.dataset.mode)));
 
   function drawD() {
     if (!dz.open) return;
@@ -2056,39 +2160,33 @@ function initApp() {
     renderResultD();
   }
   function renderResultD() {
-    const box = $('d-result');
+    const box = $('d-stats');
     box.textContent = '';
     const c = dz.d.cfg.custom;
     const stat = (value, label) => { const s = mk('div', 'stat'); s.append(mk('b', '', value), mk('span', '', label)); box.append(s); };
-    stat(`${customLength(c).toFixed(1)} m`, 'wire in the drawing');
-    if (dz.error) { box.append(mk('div', 'bad wide', dz.error)); return; }
-    if (!dz.result) { box.append(mk('div', 'wide', dz.pending ? 'Calculating…' : '')); return; }
+    const total = c.wires.reduce((t, w) => t + customWireLength(w), 0);
+    stat(`${total.toFixed(1)} m`, `of wire, ${c.wires.length} ${c.wires.length === 1 ? 'wire' : 'wires'}`);
+    const charts = document.querySelector('.d-charts');
+    if (dz.error) { box.append(mk('div', 'bad wide', dz.error)); charts.hidden = true; return; }
+    if (!dz.result) { box.append(mk('div', 'wide', dz.pending ? 'Calculating…' : '')); charts.hidden = true; return; }
     const r = dz.result, sm = r.summary;
     stat(sm.swr >= 100 ? '>100' : sm.swr.toFixed(2), `SWR at ${formatFreq(r.freq_mhz)} MHz`);
     stat(`${sm.gain_dbi.toFixed(1)} dBi`, `gain, ${sm.takeoff_deg.toFixed(0)}° take-off`);
     stat(formatZ(sm.zin[0], sm.zin[1]), 'feed impedance');
     if (dz.pending) box.append(mk('div', 'wide', 'Updating…'));
     for (const w of r.warnings || []) box.append(mk('div', 'warn wide', w));
+    charts.hidden = false;
+    let k = fitCanvas($('d-swr'));
+    drawSwr(k.ctx, k.w, k.h, r, bandOf(dz.d));
+    const { azSpec, elSpec } = polarSpecs(r);
+    k = fitCanvas($('d-az')); drawPolar(k.ctx, k.w, k.h, azSpec);
+    k = fitCanvas($('d-el')); drawPolar(k.ctx, k.w, k.h, elSpec);
   }
 
   /* preview interaction */
   function dPoint(e) {
     const r = dCanvas.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height };
-  }
-  function dProjector(w, h) {
-    const f = designerFit(dz.d.cfg.custom);
-    return makeProjector(dz.view, w, h, f.target, f.fit);
-  }
-  function syncInputs(group) {
-    for (const g of group) {
-      if (g.wire !== dz.d.sel.wire) continue;
-      const p = dz.d.cfg.custom.wires[g.wire].points[g.point];
-      ['x', 'y', 'z'].forEach((ax, k) => {
-        const inp = $('d-form').querySelector(`input[aria-label="Wire ${g.wire + 1}, point ${g.point + 1}, ${ax}"]`);
-        if (inp) { inp.value = p[k]; inp.removeAttribute('aria-invalid'); }
-      });
-    }
   }
   dCanvas.addEventListener('pointerdown', e => {
     if (!dz.open) return;
@@ -2099,8 +2197,8 @@ function initApp() {
     if (hit) {
       dz.d.sel = hit;
       dz.drag.group = coincidentPoints(dz.d.cfg.custom, hit.wire, hit.point);
-      dz.drag.vertical = $('d-vertical').checked || e.shiftKey;
-      buildDesignerForm();
+      dz.drag.vertical = dz.view.mode === '3d' && ($('d-vertical').checked || e.shiftKey);
+      highlightRow();
       drawD();
     }
     dCanvas.classList.add('dragging');
@@ -2115,18 +2213,18 @@ function initApp() {
     if (Math.hypot(q.x - dr.sx, q.y - dr.sy) > 3) dr.moved = true;
     if (!dr.moved) return;
     if (dr.mode === 'view') {
+      if (dz.view.mode !== '3d') return;
       dz.view.yaw = dr.yaw + (q.x - dr.sx) * 0.008;
       dz.view.pitch = clamp(dr.pitch + (q.y - dr.sy) * 0.008, 0.05, 1.5);
       drawD();
       return;
     }
     const c = dz.d.cfg.custom;
-    const P = dProjector(q.w, q.h);
     const cur = c.wires[dr.hit.wire].points[dr.hit.point];
-    if (dr.vertical) movePoints(c, dr.group, cur[0], cur[1], unprojectAtXY(P, q.y, cur[0], cur[1], cur[2]));
-    else { const [x, y] = unprojectAtZ(P, q.x, q.y, cur[2], cur[0], cur[1]); movePoints(c, dr.group, x, y, cur[2]); }
-    syncInputs(dr.group);
-    designerHooks.changed();
+    const np = designerProjector(dz.view, q.w, q.h, c).unproject(q.x, q.y, cur, dr.vertical);
+    movePoints(c, dr.group, np[0], np[1], np[2]);
+    refreshTable();
+    dChanged();
   });
   const endDrag = () => { dz.drag = null; dCanvas.classList.remove('dragging'); };
   dCanvas.addEventListener('pointerup', endDrag);
@@ -2136,8 +2234,8 @@ function initApp() {
     dz.view.zoom = clamp(dz.view.zoom * Math.exp(-e.deltaY * 0.001), 0.3, 6);
     drawD();
   }, { passive: false });
-  $('d-reset').addEventListener('click', () => { dz.view = { yaw: -0.6, pitch: 0.45, zoom: 1 }; drawD(); });
-  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => drawD()).observe(dCanvas);
+  $('d-reset').addEventListener('click', () => { dz.view = { mode: dz.view.mode, yaw: -0.6, pitch: 0.45, zoom: 1 }; drawD(); });
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { drawD(); if (dz.open && dz.result && !dz.error) renderResultD(); }).observe(dCanvas);
 
   /* designer actions */
   function designerCfg() {
@@ -2260,14 +2358,8 @@ if (typeof document !== 'undefined') {
 /* ---------- antenna designer (pure helpers) ---------- */
 const MAX_LIBRARY = 24;
 
-function designerAxes(custom) {
-  // true corners of the shape, for fitting the preview
-  const pts = [];
-  for (const w of custom.wires) for (const p of w.points) pts.push(p);
-  return pts;
-}
 function designerFit(custom) {
-  const pts = designerAxes(custom);
+  const pts = custom.wires.flatMap(w => w.points);
   let ext = 4, top = 3;
   for (const p of pts) { ext = Math.max(ext, Math.abs(p[0]), Math.abs(p[1])); top = Math.max(top, p[2]); }
   return { half: ext * 1.15, top, target: [0, 0, top * 0.45], fit: Math.max(ext * 1.2, top * 0.9, 4) };
@@ -2276,9 +2368,8 @@ function designerFit(custom) {
 function bakeScale(cfg) {
   const k = (cfg.params && Number.isFinite(cfg.params.scale_pct) ? cfg.params.scale_pct : 100) / 100;
   if (k === 1 || !cfg.custom) return cfg;
-  const f = cfg.custom.wires[cfg.custom.feed.wire].points[cfg.custom.feed.point];
-  let zmin = Infinity;
-  for (const w of cfg.custom.wires) for (const p of w.points) zmin = Math.min(zmin, p[2]);
+  const f = feedPoint(cfg.custom);
+  const zmin = customHeight(cfg.custom);
   const q = v => round3(clamp(v, -COORD_LIMIT, COORD_LIMIT));
   for (const w of cfg.custom.wires) {
     w.points = w.points.map(p => [q(f[0] + k * (p[0] - f[0])), q(f[1] + k * (p[1] - f[1])), q(Math.max(0, zmin + k * (p[2] - zmin)))]);
@@ -2299,60 +2390,143 @@ function sanitizeLibrary(raw, meta) {
   }
   return out;
 }
+function gridStep(span) {
+  const raw = Math.max(span, 1e-6) / 8, p = 10 ** Math.floor(Math.log10(raw)), m = raw / p;
+  return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p;
+}
+function designerBox(custom) {
+  const b = { x0: 0, x1: 0, y0: 0, y1: 0, z0: 0, z1: 0 };
+  for (const w of custom.wires) for (const p of w.points) {
+    b.x0 = Math.min(b.x0, p[0]); b.x1 = Math.max(b.x1, p[0]);
+    b.y0 = Math.min(b.y0, p[1]); b.y1 = Math.max(b.y1, p[1]);
+    b.z1 = Math.max(b.z1, p[2]);
+  }
+  return b;
+}
+const VIEW_AXES = { top: [0, 1], front: [0, 2], side: [1, 2] };
+const VIEW_TITLES = {
+  top: 'Top view: x east →, y north ↑',
+  front: 'Front view: x east →, z height ↑',
+  side: 'Side view: y north →, z height ↑',
+};
+
+/* One projector for the 3-D view and the three flat views. `unproject` turns a screen position back into
+   coordinates for a point being dragged, keeping the axis that the view cannot see. */
+function designerProjector(view, W, H, custom) {
+  const mode = view.mode || '3d';
+  if (mode === '3d') {
+    const f = designerFit(custom);
+    const P = makeProjector(view, W, H, f.target, f.fit);
+    return {
+      mode, P,
+      unproject(sx, sy, p, vertical) {
+        if (vertical) return [p[0], p[1], unprojectAtXY(P, sy, p[0], p[1], p[2])];
+        const [x, y] = unprojectAtZ(P, sx, sy, p[2], p[0], p[1]);
+        return [x, y, p[2]];
+      },
+    };
+  }
+  const box = designerBox(custom), lo = [box.x0, box.y0, box.z0], hi = [box.x1, box.y1, box.z1];
+  const [i, j] = VIEW_AXES[mode];
+  const margin = 38;
+  const s = Math.min((W - 2 * margin) / Math.max(hi[i] - lo[i], 4), (H - 2 * margin) / Math.max(hi[j] - lo[j], 4)) * (view.zoom || 1);
+  const ca = (lo[i] + hi[i]) / 2, cb = (lo[j] + hi[j]) / 2;
+  return {
+    mode, scale: s, axes: [i, j], center: [ca, cb],
+    P: p => [W / 2 + (p[i] - ca) * s, H / 2 - (p[j] - cb) * s],
+    unproject(sx, sy, p) {
+      const q = p.slice();
+      q[i] = ca + (sx - W / 2) / s;
+      q[j] = cb - (sy - H / 2) / s;
+      return q;
+    },
+  };
+}
+
 function drawDesigner(ctx, W, H, st) {
   const { custom, view, sel } = st;
   ctx.clearRect(0, 0, W, H);
-  const f = designerFit(custom);
-  const P = makeProjector(view, W, H, f.target, f.fit);
+  const pr = designerProjector(view, W, H, custom), P = pr.P;
   const line = (a, b, style, width) => {
     const p = P(a), q = P(b);
     ctx.strokeStyle = style; ctx.lineWidth = width;
     ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
   };
-  // ground grid every 2 m, brighter every 10 m
-  const g = Math.ceil(f.half / 2) * 2 + 2;
-  for (let v = -g; v <= g; v += 2) {
-    const strong = v % 10 === 0;
-    const col = strong ? 'rgba(86,120,135,0.45)' : 'rgba(86,120,135,0.16)';
-    line([v, -g, 0], [v, g, 0], col, 1);
-    line([-g, v, 0], [g, v, 0], col, 1);
+  ctx.font = '12px sans-serif';
+  if (pr.mode === '3d') {
+    const f = designerFit(custom);
+    const g = Math.ceil(f.half / 2) * 2 + 2;
+    for (let v = -g; v <= g; v += 2) {
+      const col = v % 10 === 0 ? 'rgba(86,120,135,0.45)' : 'rgba(86,120,135,0.16)';
+      line([v, -g, 0], [v, g, 0], col, 1);
+      line([-g, v, 0], [g, v, 0], col, 1);
+    }
+    line([0, 0, 0], [0, g, 0], 'rgba(163,18,46,0.55)', 1.5);
+    const n = P([0, g, 0]);
+    ctx.fillStyle = 'rgba(163,18,46,0.8)'; ctx.textAlign = 'center';
+    ctx.fillText('N', n[0], n[1] - 6);
+    for (const w of custom.wires) for (const p of w.points) {
+      if (p[2] > 0.01) line(p, [p[0], p[1], 0], 'rgba(16,36,46,0.18)', 1);
+    }
+  } else {
+    const [i, j] = pr.axes, s = pr.scale;
+    const step = gridStep(Math.max(W, H) / s);
+    const aLo = pr.center[0] - W / 2 / s, aHi = pr.center[0] + W / 2 / s;
+    const bLo = pr.center[1] - H / 2 / s, bHi = pr.center[1] + H / 2 / s;
+    const at = (a, b) => { const p = [0, 0, 0]; p[i] = a; p[j] = b; return P(p); };
+    ctx.textAlign = 'center'; ctx.fillStyle = MUTED;
+    for (let a = Math.ceil(aLo / step) * step; a <= aHi; a += step) {
+      const p = at(a, bLo), q = at(a, bHi);
+      ctx.strokeStyle = Math.abs(a) < 1e-9 ? 'rgba(86,120,135,0.55)' : 'rgba(86,120,135,0.2)';
+      ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(p[0], 0); ctx.lineTo(p[0], H); ctx.stroke();
+      ctx.fillText(String(round3(a)), p[0], H - 6);
+    }
+    ctx.textAlign = 'left';
+    for (let b = Math.ceil(bLo / step) * step; b <= bHi; b += step) {
+      const p = at(aLo, b);
+      ctx.strokeStyle = Math.abs(b) < 1e-9 ? 'rgba(86,120,135,0.55)' : 'rgba(86,120,135,0.2)';
+      ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, p[1]); ctx.lineTo(W, p[1]); ctx.stroke();
+      ctx.fillText(String(round3(b)), 4, p[1] - 3);
+    }
+    if (pr.mode !== 'top') {                                  // the ground
+      const g0 = at(aLo, 0)[1];
+      ctx.fillStyle = 'rgba(122,94,72,0.18)';
+      ctx.fillRect(0, g0, W, Math.max(0, H - g0));
+      ctx.strokeStyle = 'rgba(122,94,72,0.9)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(0, g0); ctx.lineTo(W, g0); ctx.stroke();
+    }
+    ctx.fillStyle = INK; ctx.textAlign = 'right';
+    ctx.fillText(VIEW_TITLES[pr.mode] + '  (metres)', W - 8, 16);
+    if (pr.mode === 'top') {
+      const n = at(0, bHi);
+      ctx.fillStyle = 'rgba(163,18,46,0.85)'; ctx.textAlign = 'center';
+      ctx.fillText('N', n[0] + 10, 32);
+    }
   }
-  // compass axes
-  line([0, 0, 0], [0, g, 0], 'rgba(163,18,46,0.55)', 1.5);
-  const n = P([0, g, 0]);
-  ctx.fillStyle = 'rgba(163,18,46,0.8)'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
-  ctx.fillText('N', n[0], n[1] - 6);
-  // drop lines from every point to the ground, so height reads clearly
-  for (const w of custom.wires) for (const p of w.points) {
-    if (p[2] > 0.01) line(p, [p[0], p[1], 0], 'rgba(16,36,46,0.18)', 1);
-  }
-  // wires
-  for (const w of custom.wires) {
-    ctx.strokeStyle = '#0b7a85'; ctx.lineWidth = 3; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-    ctx.beginPath();
-    w.points.forEach((p, i) => { const q = P(p); if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); });
-    ctx.stroke();
-  }
-  // points
+  custom.wires.forEach((w, wi) => {
+    const path = () => {
+      ctx.beginPath();
+      w.points.forEach((p, k) => { const q = P(p); if (k) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); });
+    };
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    if (sel && sel.wire === wi) { path(); ctx.strokeStyle = 'rgba(242,183,5,0.7)'; ctx.lineWidth = 8; ctx.stroke(); }
+    path(); ctx.strokeStyle = '#0b7a85'; ctx.lineWidth = 3; ctx.stroke();
+  });
   custom.wires.forEach((w, wi) => w.points.forEach((p, pi) => {
-    const q = P(p);
-    const isSel = sel && sel.wire === wi && sel.point === pi;
-    ctx.beginPath(); ctx.arc(q[0], q[1], isSel ? 7 : 4, 0, Math.PI * 2);
-    ctx.fillStyle = isSel ? '#f2b705' : '#fff';
-    ctx.fill();
+    const q = P(p), on = sel && sel.wire === wi && sel.point === pi;
+    ctx.beginPath(); ctx.arc(q[0], q[1], on ? 7 : 4, 0, Math.PI * 2);
+    ctx.fillStyle = on ? '#f2b705' : '#fff'; ctx.fill();
     ctx.strokeStyle = '#075c65'; ctx.lineWidth = 2; ctx.stroke();
   }));
-  // feed marker
-  const fp = P(custom.wires[custom.feed.wire].points[custom.feed.point]);
+  const fp = P(feedPoint(custom));
   ctx.beginPath();
   ctx.moveTo(fp[0], fp[1] - 11); ctx.lineTo(fp[0] + 8, fp[1]); ctx.lineTo(fp[0], fp[1] + 11); ctx.lineTo(fp[0] - 8, fp[1]); ctx.closePath();
   ctx.strokeStyle = '#a3122e'; ctx.lineWidth = 2; ctx.stroke();
-  ctx.fillStyle = '#a3122e'; ctx.textAlign = 'left'; ctx.fillText('feed', fp[0] + 12, fp[1] - 8);
-  return P;
+  ctx.fillStyle = '#a3122e'; ctx.textAlign = 'left'; ctx.fillText('source', fp[0] + 12, fp[1] - 8);
+  return pr;
 }
 function pickDesignerPoint(custom, view, W, H, x, y, radius = 12) {
-  const f = designerFit(custom);
-  const P = makeProjector(view, W, H, f.target, f.fit);
+  const P = designerProjector(view, W, H, custom).P;
   let best = null, bd = radius * radius;
   custom.wires.forEach((w, wi) => w.points.forEach((p, pi) => {
     const q = P(p);
@@ -2417,10 +2591,10 @@ if (typeof module !== 'undefined' && module.exports) {
     formatZ, formatFreq, fmtValue, polarPoint, polarRadius,
     prepareAntenna, sceneBounds, sceneProjector, unprojectGround, pickItems, pickTarget,
     objectFaces, visibleFaces, objectOutline, defaultObject, sanitizeGarden, serializeGarden, defaultGardenRaw,
-    defaultCustom, sanitizeCustom, customAddWire, customRemoveWire, customAddPoint, customRemovePoint, customVertices,
-    fixFeed, customPointTotal, MAX_CUSTOM_WIRES, MAX_CUSTOM_POINTS, MAX_CUSTOM_TOTAL, COORD_LIMIT,
+    defaultCustom, sanitizeCustom, customAddWire, customRemoveWire, customVertices, customFeedXYZ, feedPoint, polyAt,
+    customHeight, customSetHeight, customWireLength, fixFeed, MAX_CUSTOM_WIRES, MAX_CUSTOM_POINTS, MAX_CUSTOM_TOTAL, COORD_LIMIT,
     unprojectAtZ, unprojectAtXY, coincidentPoints, movePoints,
-    bakeScale, sanitizeLibrary, drawDesigner, pickDesignerPoint, designerFit, customLength, MAX_LIBRARY,
+    bakeScale, sanitizeLibrary, drawDesigner, pickDesignerPoint, designerFit, designerProjector, designerBox, gridStep, customLength, MAX_LIBRARY,
     drawScene, drawSwr, drawPolar, polarSpecs, OBJECT_SPECS, MAX_ANTENNAS, MAX_OBJECTS, POS_RANGE,
   };
 }

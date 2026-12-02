@@ -205,7 +205,7 @@ test('sanitizeGarden: safe against bad input, clamps, drops unknown things', () 
   assert.strictEqual(y.cfg.band, '20m');
   assert.ok(y.cfg.freq >= 14 && y.cfg.freq <= 14.35);
   assert.strictEqual(y.cfg.params.elements, 6);
-  assert.strictEqual(y.cfg.params.height_m, 3);
+  assert.strictEqual(y.cfg.params.height_m, 2);
   assert.ok(!('bogus' in y.cfg.params));
   assert.strictEqual(y.cfg.z0, 50); assert.strictEqual(y.cfg.diameter, 2); assert.strictEqual(y.cfg.rotation, 359);
   assert.strictEqual(y.x, app.POS_RANGE); assert.strictEqual(y.y, 0);
@@ -326,41 +326,53 @@ test('footprints are only drawn when there is ground', () => {
 
 
 // ---- custom antennas
-test('sanitizeCustom: clamps, drops junk, repairs the feed', () => {
+test('sanitizeCustom: clamps, drops junk, repairs the feed, splits old polylines', () => {
   assert.strictEqual(app.sanitizeCustom(null), null);
   assert.strictEqual(app.sanitizeCustom({ wires: [{ points: [[0, 0, 1]] }] }), null);
   const c = app.sanitizeCustom({
-    wires: [{ points: [[1e9, 'x', 5], [0, 0, 5], [1, 2], [2, 0, 5]] }, 'bad', { points: [[0, 0, 1], [1, 0, 1]] }],
-    feed: { wire: 99, point: 99 },
+    wires: [{ points: [[1e9, 'x', 5], [0, 0, 5], [1, 2], [2, 0, 5]], radius_mm: 1e6 }, 'bad', { points: [[0, 0, 1], [1, 0, 1]], segments: 9999 }],
+    feed: { wire: 99, pos: 7 },
   });
-  assert.strictEqual(c.wires.length, 2);
-  assert.strictEqual(c.wires[0].points.length, 3);               // the short point is dropped
+  assert.strictEqual(c.wires.length, 3);                          // the 3-point polyline became two straight wires
+  assert.ok(c.wires.every(w => w.points.length === 2));
   assert.strictEqual(c.wires[0].points[0][0], app.COORD_LIMIT);
   assert.strictEqual(c.wires[0].points[0][1], 0);
-  assert.deepStrictEqual(c.feed, { wire: 1, point: 1 });
-  const many = { wires: Array.from({ length: 50 }, () => ({ points: Array.from({ length: 50 }, (_, i) => [i, 0, 3]) })) };
+  assert.ok(c.wires[0].radius_mm <= 25 && c.wires[1].radius_mm === c.wires[0].radius_mm);
+  assert.strictEqual(c.wires[2].segments, 100);
+  assert.ok(c.feed.wire >= 0 && c.feed.wire < c.wires.length && c.feed.pos >= 0 && c.feed.pos <= 1);
+  const old = app.sanitizeCustom({ wires: [{ points: [[-4, 0, 10], [0, 0, 10], [4, 0, 10]] }], feed: { wire: 0, point: 1 } });
+  assert.deepStrictEqual(old.feed, { wire: 0, pos: 1 });          // the old vertex 1 is the end of the first piece
+  const many = { wires: Array.from({ length: 80 }, (_, i) => ({ points: [[i, 0, 3], [i, 1, 3]] })) };
   const m = app.sanitizeCustom(many);
   assert.ok(m.wires.length <= app.MAX_CUSTOM_WIRES);
-  assert.ok(app.customPointTotal(m) <= app.MAX_CUSTOM_TOTAL);
 });
 
 test('custom edit helpers respect limits and keep the feed valid', () => {
   const c = app.defaultCustom(14.175);
+  assert.strictEqual(c.wires[0].points.length, 2);
   assert.ok(app.customAddWire(c));
   assert.strictEqual(c.wires.length, 2);
-  assert.ok(app.customAddPoint(c, 0));
-  assert.strictEqual(c.wires[0].points.length, 4);
-  c.feed = { wire: 0, point: 3 };
-  assert.ok(app.customRemovePoint(c, 0, 0));
-  assert.deepStrictEqual(c.feed, { wire: 0, point: 2 });
-  assert.ok(app.customRemovePoint(c, 0, 0));
-  assert.ok(!app.customRemovePoint(c, 0, 0), 'a wire keeps at least two points');
-  c.feed = { wire: 1, point: 1 };
+  c.feed = { wire: 1, pos: 0.5 };
   assert.ok(app.customRemoveWire(c, 1));
   assert.ok(!app.customRemoveWire(c, 0), 'the last wire stays');
-  assert.ok(c.feed.wire < c.wires.length && c.feed.point < c.wires[c.feed.wire].points.length);
+  assert.ok(c.feed.wire < c.wires.length);
   for (let i = 0; i < 100; i++) app.customAddWire(c);
-  assert.ok(c.wires.length <= app.MAX_CUSTOM_WIRES && app.customPointTotal(c) <= app.MAX_CUSTOM_TOTAL);
+  assert.ok(c.wires.length <= app.MAX_CUSTOM_WIRES);
+  const f = app.feedPoint(app.defaultCustom(14.175));
+  near(f[0], 0, 1e-9); near(f[2], 10, 1e-9);
+});
+
+test('height: read the lowest point, set it, and it clamps', () => {
+  const c = app.defaultCustom(14.175);
+  assert.strictEqual(app.customHeight(c), 10);
+  app.customAddWire(c);
+  app.customSetHeight(c, 6);
+  assert.strictEqual(app.customHeight(c), 6);
+  assert.ok(c.wires.every(w => w.points.every(p => p[2] >= 6)));
+  app.customSetHeight(c, -5);
+  assert.strictEqual(app.customHeight(c), 0);
+  app.customSetHeight(c, 1e9);
+  assert.strictEqual(app.customHeight(c), app.COORD_LIMIT);
 });
 
 test('sanitizeGarden keeps a custom antenna and its name through save and load', () => {
@@ -384,7 +396,7 @@ test('sanitizeGarden keeps a custom antenna and its name through save and load',
 
 const customReq = {
   antenna: 'custom', params: { scale_pct: 110 },
-  custom: { wires: [{ points: [[-4, 0, 10], [0, 0, 10], [4, 0, 10]] }, { points: [[4, 0, 10], [4, 3, 12]] }], feed: { wire: 0, point: 1 } },
+  custom: { wires: [{ points: [[-4, 0, 10], [0, 0, 10]] }, { points: [[0, 0, 10], [4, 0, 10]] }, { points: [[4, 0, 10], [4, 3, 12]], radius_mm: 3, segments: 6 }], feed: { wire: 0, pos: 1 } },
   ground: 'average', rotation_deg: 30,
 };
 
@@ -441,27 +453,37 @@ test('unprojectAtZ / unprojectAtXY invert the projector', () => {
 
 test('moving a point moves everything joined to it, and keeps values sane', () => {
   const c = JSON.parse(JSON.stringify(customReq.custom));          // wire 2 starts where wire 1 ends
-  const group = app.coincidentPoints(c, 0, 2);
+  const group = app.coincidentPoints(c, 0, 1);
   assert.strictEqual(group.length, 2);
   app.movePoints(c, group, 5.04, -1.26, 8.77);
-  assert.deepStrictEqual(c.wires[0].points[2], c.wires[1].points[0]);
-  assert.deepStrictEqual(c.wires[0].points[2], [5, -1.3, 8.8]);
+  assert.deepStrictEqual(c.wires[0].points[1], c.wires[1].points[0]);
+  assert.deepStrictEqual(c.wires[0].points[1], [5, -1.3, 8.8]);
   app.movePoints(c, group, 1e9, -1e9, -5);
-  assert.deepStrictEqual(c.wires[0].points[2], [app.COORD_LIMIT, -app.COORD_LIMIT, 0]);
+  assert.deepStrictEqual(c.wires[0].points[1], [app.COORD_LIMIT, -app.COORD_LIMIT, 0]);
 });
 
-test('designer: picking, drawing, and the saved library', () => {
-  const view = { yaw: -0.6, pitch: 0.45, zoom: 1 };
+test('designer: picking and drawing in every view, and the saved library', () => {
   const c = app.defaultCustom(14.175);
-  const f = app.designerFit(c);
-  const P = app.makeProjector(view, 600, 400, f.target, f.fit);
-  const q = P(c.wires[0].points[2]);
-  assert.deepStrictEqual(app.pickDesignerPoint(c, view, 600, 400, q[0] + 3, q[1] - 2), { wire: 0, point: 2 });
-  assert.strictEqual(app.pickDesignerPoint(c, view, 600, 400, 5, 5), null);
-  const ctx = mockCtx();
-  app.drawDesigner(ctx, 600, 400, { custom: c, view, sel: { wire: 0, point: 1 } });
-  finite(ctx);
-  assert.ok(app.customLength(c) > 8 && app.customLength(c) < 12);
+  c.wires.push({ points: [[c.wires[0].points[1][0], 0, 10], [c.wires[0].points[1][0], 0, 7]] });
+  for (const mode of ['3d', 'top', 'front', 'side']) {
+    const view = { mode, yaw: -0.6, pitch: 0.45, zoom: 1 };
+    const pr = app.designerProjector(view, 600, 400, c);
+    const q = pr.P(c.wires[0].points[1]);
+    const hit = app.pickDesignerPoint(c, view, 600, 400, q[0] + 3, q[1] - 2);
+    assert.ok(hit && hit.wire <= 1, 'picks an end in ' + mode);
+    assert.strictEqual(app.pickDesignerPoint(c, view, 600, 400, 2, 2), null);
+    const ctx = mockCtx();
+    app.drawDesigner(ctx, 600, 400, { custom: c, view, sel: { wire: 0, point: 1 } });
+    finite(ctx);
+    if (mode !== '3d') {                                           // flat views: dragging keeps the hidden axis
+      const p = c.wires[0].points[1];
+      const r = pr.unproject(q[0] + 20, q[1] - 20, p);
+      const hidden = 3 - pr.axes[0] - pr.axes[1];
+      assert.strictEqual(r[hidden], p[hidden]);
+      near(pr.P(r)[0], q[0] + 20, 1e-6); near(pr.P(r)[1], q[1] - 20, 1e-6);
+    }
+  }
+  assert.ok(app.customLength(c) > 8 && app.customLength(c) < 15);
   const lib = app.sanitizeLibrary([
     { name: '  Loop A  ', band: '40m', diameter: 3, custom: c }, { name: 'bad', custom: { wires: [] } }, 7, null,
     { custom: c, band: 'nope', diameter: 999 },
@@ -474,7 +496,6 @@ test('designer: picking, drawing, and the saved library', () => {
   assert.deepStrictEqual(app.sanitizeLibrary('x', meta), []);
   assert.strictEqual(app.sanitizeLibrary(Array(100).fill({ custom: c }), meta).length, app.MAX_LIBRARY);
 });
-
 
 test('the house setting is validated and survives save and load', () => {
   const raw = JSON.parse(JSON.stringify(app.defaultGardenRaw(meta)));

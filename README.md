@@ -133,3 +133,12 @@ Rules: wires connect only where they share a point at exactly the same position.
 Add an entry to `ANTENNAS` and a branch in `build()` in `antennas.py`. The controls appear in the UI automatically.
 To use NEC instead of the built-in solver, replace `solver.solve` and `solver.radiation_intensity` with a
 nec2c-backed version that returns the same values; nothing else changes.
+
+## Designer: height and wire table (MMANA-GAL style)
+
+* **Height** – every preset has a height box, and the designer has "Height of lowest point" which lifts or lowers the whole antenna. The ground and houses react to it as usual.
+* **Wire table** – each wire is a straight line X1 Y1 Z1 to X2 Y2 Z2 (metres; x east, y north, z up) with an optional radius (mm) and segment count. Blank means "use the wire diameter" / "choose automatically". Wires join where an end sits exactly on another end.
+* **Source** – pick a wire and a position in percent along it (50 = centre).
+* **Views** – 3D, Top, Front and Side. Drag a point in any view; every wire end at that spot moves with it.
+* **Results** – SWR across the band plus azimuth and elevation patterns update as you edit.
+* Limits: 40 wires, 100 segments per wire, 160 segments overall in the table (older designs with multi-point wires are split into straight wires automatically).

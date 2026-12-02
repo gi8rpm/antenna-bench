@@ -290,19 +290,25 @@ body.busy .results { opacity: 0.72; }
 .designer-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .designer-actions .btn { width: auto; padding: 8px 14px; }
 #d-msg { margin: 8px 16px 0; }
-.designer-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 340px 1fr; }
+.designer-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(440px, 520px) 1fr; }
 .d-form { overflow-y: auto; padding: 14px 16px; border-right: 1px solid var(--rule); }
 .d-form .custom { border-top: 0; padding-top: 0; }
 .d-stage { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--stage); }
 .d-canvas { flex: 1; min-height: 240px; width: 100%; display: block; touch-action: none; cursor: grab; }
 .d-canvas.over-point { cursor: pointer; }
 .d-canvas.dragging { cursor: grabbing; }
-.d-result { padding: 10px 16px 14px; border-top: 1px solid var(--rule); display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px 16px; font-size: 13px; }
-.d-result .stat b { display: block; font-size: 18px; }
-.d-result .stat span { color: var(--muted); }
-.d-result .wide { grid-column: 1 / -1; }
-.d-result .warn { color: var(--warn); background: var(--warn-bg); padding: 6px 8px; border-radius: var(--radius); }
-.d-result .bad { color: var(--err); background: var(--err-bg); padding: 6px 8px; border-radius: var(--radius); }
+.d-result { padding: 10px 16px 14px; border-top: 1px solid var(--rule); font-size: 13px; }
+.d-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px 16px; }
+.d-charts { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 10px; margin-top: 10px; }
+.d-charts[hidden] { display: none; }
+.d-charts figure { margin: 0; min-width: 0; }
+.d-charts figcaption { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+.d-charts canvas { width: 100%; height: 150px; display: block; }
+.d-stats .stat b { display: block; font-size: 18px; }
+.d-stats .stat span { color: var(--muted); }
+.d-stats .wide { grid-column: 1 / -1; }
+.d-stats .warn { color: var(--warn); background: var(--warn-bg); padding: 6px 8px; border-radius: var(--radius); }
+.d-stats .bad { color: var(--err); background: var(--err-bg); padding: 6px 8px; border-radius: var(--radius); }
 body.modal-open { overflow: hidden; }
 @media (max-width: 800px) {
   .designer { padding: 0; }
@@ -312,3 +318,26 @@ body.modal-open { overflow: hidden; }
   .d-stage { order: 1; }
   .d-canvas { min-height: 300px; flex: none; height: 300px; }
 }
+
+/* MMANA-style editor */
+.views { display: flex; gap: 4px; }
+.views .pill { padding: 4px 10px; }
+.inline { display: flex; align-items: center; gap: 6px; }
+.inline input { min-width: 0; }
+.inline .unit { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.d-form h3 { margin: 14px 0 6px; font-size: 14px; }
+.tbl-wrap { overflow-x: auto; margin-bottom: 8px; border: 1px solid var(--rule); border-radius: var(--radius); }
+table.wires { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
+table.wires th, table.wires td { padding: 2px 2px; text-align: center; white-space: nowrap; }
+table.wires thead th { background: var(--stage); font-weight: 600; padding: 4px 2px; }
+table.wires tbody th { color: var(--muted); font-weight: 600; padding: 0 4px; }
+table.wires input { width: 56px; padding: 3px 2px; box-sizing: border-box; font: inherit; text-align: right; border: 1px solid var(--rule); border-radius: 3px; }
+table.wires input[aria-invalid="true"] { border-color: var(--err); background: var(--err-bg); }
+table.wires td.len { padding: 0 6px; color: var(--muted); }
+table.wires tr.sel { background: rgba(0, 120, 160, 0.10); }
+table.wires .x { border: 0; background: none; cursor: pointer; font-size: 16px; color: var(--muted); }
+table.wires .x:disabled { opacity: 0.3; cursor: default; }
+@media (max-width: 800px) { .d-charts { grid-template-columns: 1fr; } .designer-body { grid-template-columns: 1fr; } }
+
+#d-name { width: 100%; box-sizing: border-box; }
+table.wires input[id$='-s'], table.wires input[id$='-r'] { width: 46px; }

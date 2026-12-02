@@ -375,15 +375,62 @@ class Custom(unittest.TestCase):
             {**ok, "wires": [{"points": [[0, 0, float("nan")], [1, 0, 5]]}]},
             {**ok, "wires": [{"points": [[0, 0, 5], [500, 0, 5]]}]},                      # too far
             {**ok, "wires": [{"points": [[0, 0, 5]] * 41}]},
-            {**ok, "wires": [{"points": [[0, 0, 5], [1, 0, 5]]}] * 13},
-            {**ok, "wires": [{"points": [[i, 0, 5] for i in range(40)]}] * 3},            # 120 points in total
+            {**ok, "wires": [{"points": [[0, 0, 5], [1, 0, 5]]}] * 41},
+            {**ok, "wires": [{"points": [[i, 0, 5] for i in range(40)]}] * 5},            # 200 points in total
             {**ok, "feed": None}, {**ok, "feed": {"wire": 1, "point": 0}}, {**ok, "feed": {"wire": 0, "point": 2}},
             {**ok, "feed": {"wire": "0", "point": 0}}, {**ok, "feed": {"wire": 0, "point": True}},
             {**ok, "feed": {"wire": -1, "point": 0}},
+            {**ok, "feed": {"wire": 0, "pos": 1.5}}, {**ok, "feed": {"wire": 0, "pos": -0.1}},
+            {**ok, "feed": {"wire": 0}}, {**ok, "feed": {"wire": 0, "pos": True}},
+            {**ok, "wires": [{"points": [[0, 0, 5], [1, 0, 5]], "radius_mm": 0}]},
+            {**ok, "wires": [{"points": [[0, 0, 5], [1, 0, 5]], "radius_mm": 999}]},
+            {**ok, "wires": [{"points": [[0, 0, 5], [1, 0, 5]], "radius_mm": "2"}]},
+            {**ok, "wires": [{"points": [[0, 0, 5], [1, 0, 5]], "segments": 0.5}]},
+            {**ok, "wires": [{"points": [[0, 0, 5], [1, 0, 5]], "segments": 1000}]},
+            {**ok, "wires": [{"points": [[0, 0, 5], [1, 0, 5]], "segments": -3}]},
         ]
         for b in bad:
             with self.assertRaises(ValueError, msg=str(b)[:70]):
                 antennas.validate_custom(b)
+
+    def test_source_position_along_a_wire_matches_a_vertex_feed(self):
+        a = {"wires": [{"points": [[-5, 0, 12], [5, 0, 12]]}], "feed": {"wire": 0, "pos": 0.5}}
+        b = {"wires": [{"points": [[-5, 0, 12], [0, 0, 12], [5, 0, 12]]}], "feed": {"wire": 0, "point": 1}}
+        ra, rb = self.run_custom(a), self.run_custom(b)
+        self.assertAlmostEqual(ra["summary"]["zin"][0], rb["summary"]["zin"][0], delta=0.01)
+        self.assertAlmostEqual(ra["summary"]["gain_dbi"], rb["summary"]["gain_dbi"], delta=0.01)
+        v = antennas.validate_custom(a)                       # a vertex was added at the middle
+        self.assertEqual(len(v["wires"][0]), 3)
+        self.assertEqual(v["feed"], (0, 1))
+        end = antennas.validate_custom({**a, "feed": {"wire": 0, "pos": 1}})
+        self.assertEqual(end["feed"], (0, 1))                 # the end vertex, nothing added
+        off = antennas.validate_custom({**a, "feed": {"wire": 0, "pos": 0.25}})["wires"][0]
+        self.assertAlmostEqual(off[1][0], -2.5, places=6)
+
+    def test_per_wire_radius_and_segments(self):
+        base = {"wires": [{"points": [[-5, 0, 12], [5, 0, 12]]}], "feed": {"wire": 0, "pos": 0.5}}
+        thick = {"wires": [{"points": [[-5, 0, 12], [5, 0, 12]], "radius_mm": 12}], "feed": {"wire": 0, "pos": 0.5}}
+        r0, r1 = self.run_custom(base), self.run_custom(thick)
+        # a fatter wire has a lower reactance slope and a slightly shorter resonance
+        self.assertNotEqual(r0["summary"]["zin"], r1["summary"]["zin"])
+        self.assertEqual(r1["geometry"]["wires"][0]["radius"], 0.012)
+        self.assertEqual(r0["geometry"]["wires"][0]["radius"], 0.001)
+        few = {"wires": [{"points": [[-5, 0, 12], [5, 0, 12]], "segments": 21}], "feed": {"wire": 0, "pos": 0.5}}
+        many = {"wires": [{"points": [[-5, 0, 12], [5, 0, 12]], "segments": 61}], "feed": {"wire": 0, "pos": 0.5}}
+        rf, rm = self.run_custom(few), self.run_custom(many)
+        self.assertEqual(len(rf["geometry"]["wires"][0]["points"]) - 1, 21)
+        self.assertEqual(len(rm["geometry"]["wires"][0]["points"]) - 1, 61)
+        self.assertAlmostEqual(rf["summary"]["zin"][0], rm["summary"]["zin"][0], delta=0.06 * rm["summary"]["zin"][0])
+
+    def test_wire_below_the_ground_limit_uses_its_own_radius(self):
+        c = {"wires": [{"points": [[-5, 0, 0.5], [5, 0, 0.5]], "radius_mm": 1}], "feed": {"wire": 0, "pos": 0.5}}
+        self.run_custom(c)                                    # 0.5 m is fine for a thin wire
+        c["wires"][0]["radius_mm"] = 25                      # 5 x 25 mm = 0.125 m < 0.3 m minimum still fine
+        self.run_custom(c)
+        c["wires"][0]["points"] = [[-5, 0, 0.2], [5, 0, 0.2]]
+        with self.assertRaises(ValueError):
+            self.run_custom(c)
+
 
     def test_template_errors(self):
         for req in ({"template": "teapot"}, {"template": 5}, {}, "x", {"template": "dipole", "params": 3},

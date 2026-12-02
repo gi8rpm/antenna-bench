@@ -124,13 +124,26 @@
       <div class="designer-body">
         <div id="d-form" class="d-form"></div>
         <div class="d-stage">
-          <canvas id="d-canvas" class="d-canvas" role="img" aria-label="3-D preview of the antenna wires"></canvas>
           <div class="stage-bar">
+            <div class="views" id="d-views" role="group" aria-label="View">
+              <button type="button" class="pill" data-mode="3d" aria-pressed="true">3D</button>
+              <button type="button" class="pill" data-mode="top" aria-pressed="false">Top</button>
+              <button type="button" class="pill" data-mode="front" aria-pressed="false">Front</button>
+              <button type="button" class="pill" data-mode="side" aria-pressed="false">Side</button>
+            </div>
             <button type="button" id="d-reset" class="btn small">Reset view</button>
-            <label class="check"><input type="checkbox" id="d-vertical"> Drag points up and down</label>
-            <span class="hint">Drag a point to move it. Drag empty space to rotate. Scroll to zoom.</span>
+            <label class="check" id="d-vertical-wrap"><input type="checkbox" id="d-vertical"> Drag points up and down</label>
+            <span class="hint" id="d-hint">Drag a point to move it. Drag empty space to rotate. Scroll to zoom.</span>
           </div>
-          <div id="d-result" class="d-result" aria-live="polite"></div>
+          <canvas id="d-canvas" class="d-canvas" role="img" aria-label="Preview of the antenna wires"></canvas>
+          <div id="d-result" class="d-result" aria-live="polite">
+            <div id="d-stats" class="d-stats"></div>
+            <div class="d-charts">
+              <figure><figcaption>SWR</figcaption><canvas id="d-swr" role="img" aria-label="SWR against frequency"></canvas></figure>
+              <figure><figcaption>Azimuth</figcaption><canvas id="d-az" role="img" aria-label="Azimuth pattern"></canvas></figure>
+              <figure><figcaption>Elevation</figcaption><canvas id="d-el" role="img" aria-label="Elevation pattern"></canvas></figure>
+            </div>
+          </div>
         </div>
       </div>
     </div>
