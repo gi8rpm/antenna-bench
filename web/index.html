@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Antenna Bench</title>
+  <meta name="description" content="Model an antenna over real ground before you cut any wire: gain, take-off angle, SWR and radiation pattern.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Antenna Bench</h1>
+    <p class="tag">Model an antenna over real ground before you cut any wire.</p>
+    <div class="file-actions">
+      <button type="button" id="save-garden" class="btn small">Save garden</button>
+      <button type="button" id="open-garden" class="btn small">Open garden</button>
+      <input type="file" id="open-file" accept=".json,application/json" hidden>
+    </div>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+  </header>
+
+  <div class="layout">
+    <form id="controls" class="controls" autocomplete="off" aria-label="Garden and antenna settings">
+      <section class="garden" aria-labelledby="garden-h">
+        <h2 id="garden-h">Garden</h2>
+        <ul id="items" class="items"></ul>
+        <button type="button" id="open-designer" class="btn primary design-btn">Design your own antenna</button>
+        <div class="adders">
+          <button type="button" id="add-antenna" class="btn small">Add preset antenna</button>
+          <button type="button" id="add-house" class="btn small">Add house</button>
+          <button type="button" id="add-tree" class="btn small">Add tree</button>
+        </div>
+        <div class="library-box">
+          <h3 class="sub-h">My antennas</h3>
+          <ul id="library" class="library"></ul>
+          <p id="library-empty" class="note">Antennas you design and save appear here, ready to add to the garden.</p>
+        </div>
+        <div class="field">
+          <label class="label" for="ground">Ground (whole garden)</label>
+          <select id="ground"></select>
+        </div>
+        <div class="field">
+          <label class="label" for="house-effect">Houses in the calculation</label>
+          <select id="house-effect"></select>
+        </div>
+        <p class="note">Houses are modelled as a simple wire-grid box, so they change each antenna's pattern, gain and impedance. The material setting is a rough planning estimate, not a measurement. Trees are drawn but not modelled. Antennas are solved one at a time and do not couple to each other.</p>
+      </section>
+      <section id="editor" class="editor" aria-label="Selected item"></section>
+    </form>
+
+    <section class="stage" aria-label="Radiation pattern in 3-D">
+      <canvas id="scene" role="img" aria-label="3-D radiation pattern"></canvas>
+      <div class="stage-bar">
+        <button type="button" id="reset-view" class="btn small">Reset view</button>
+        <label class="check"><input type="checkbox" id="show-pattern" checked> Pattern</label>
+        <label class="check"><input type="checkbox" id="show-footprints" checked> Footprints</label>
+        <label class="check"><input type="checkbox" id="show-ground" checked> Ground</label>
+        <span class="hint">Drag empty space to rotate, drag an item to move it, scroll to zoom</span>
+      </div>
+      <div id="error" class="error" role="alert" hidden></div>
+    </section>
+
+    <aside class="results" aria-label="Results">
+      <h2 id="results-title" class="results-title">Results</h2>
+      <section class="headline" aria-label="Key results">
+        <div class="big">
+          <span class="big-num" id="gain-num">–</span>
+          <span class="big-unit">dBi</span>
+        </div>
+        <p id="gain-sub" class="sub"></p>
+        <div class="big small-big">
+          <span class="big-num" id="swr-num">–</span>
+          <span class="big-unit">SWR</span>
+        </div>
+        <p id="swr-sub" class="sub"></p>
+      </section>
+
+      <div id="warnings"></div>
+
+      <dl class="facts" id="facts"></dl>
+
+      <figure class="plot">
+        <figcaption>SWR across the band</figcaption>
+        <canvas id="swr" class="c-swr" role="img" aria-label="SWR against frequency"></canvas>
+      </figure>
+
+      <div class="polars">
+        <figure class="plot">
+          <figcaption id="az-cap">Compass view</figcaption>
+          <canvas id="az" class="c-polar" role="img" aria-label="Gain by compass bearing"></canvas>
+        </figure>
+        <figure class="plot">
+          <figcaption id="el-cap">Side view</figcaption>
+          <canvas id="el" class="c-polar" role="img" aria-label="Gain by elevation angle"></canvas>
+        </figure>
+      </div>
+
+      <section aria-label="Build sheet">
+        <h2>Build sheet</h2>
+        <dl class="facts" id="dims"></dl>
+      </section>
+    </aside>
+  </div>
+
+  <footer class="foot">
+    <p>Results come from a thin-wire method-of-moments solver. Real ground uses a reflection-coefficient approximation, so treat very low antennas with caution, and check any build against measurements.</p>
+  </footer>
+
+  <div id="designer" class="designer" role="dialog" aria-modal="true" aria-labelledby="designer-h" hidden>
+    <div class="designer-card">
+      <header class="designer-head">
+        <div>
+          <h2 id="designer-h">Antenna designer</h2>
+          <p class="note" id="designer-sub">Draw the wires, check the result, then add it to your garden.</p>
+        </div>
+        <div class="designer-actions">
+          <button type="button" id="d-add" class="btn primary">Add to garden</button>
+          <button type="button" id="d-save" class="btn">Save to my antennas</button>
+          <button type="button" id="d-close" class="btn">Close</button>
+        </div>
+      </header>
+      <p id="d-msg" class="error" role="alert" hidden></p>
+      <div class="designer-body">
+        <div id="d-form" class="d-form"></div>
+        <div class="d-stage">
+          <canvas id="d-canvas" class="d-canvas" role="img" aria-label="3-D preview of the antenna wires"></canvas>
+          <div class="stage-bar">
+            <button type="button" id="d-reset" class="btn small">Reset view</button>
+            <label class="check"><input type="checkbox" id="d-vertical"> Drag points up and down</label>
+            <span class="hint">Drag a point to move it. Drag empty space to rotate. Scroll to zoom.</span>
+          </div>
+          <div id="d-result" class="d-result" aria-live="polite"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
